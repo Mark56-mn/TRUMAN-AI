@@ -1,0 +1,7 @@
+# Ignore trained weights & raw corpus
+truman_model.json
+truman_vocab.json
+corpus.txt
+*.log
+__pycache__/
+backup/
