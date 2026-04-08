@@ -16,7 +16,11 @@ class TinyLM:
     def _relu(self, x): return [max(0.0, v) for v in x]
     def _relu_grad(self, x): return [1.0 if v > 0 else 0.0 for v in x]
     def _softmax(self, logits):
-        m = max(logits); exps = [math.exp(v-m) for v in logits]; s = sum(exps)
+        # Numerical stability for softmax
+        m = max(logits)
+        exps = [math.exp(v - m) for v in logits]
+        s = sum(exps)
+        if s == 0: return [1.0/len(logits)] * len(logits)
         return [e/s for e in exps]
 
     def forward(self, x_ids):
@@ -31,34 +35,51 @@ class TinyLM:
 
     def train_step(self, x_ids, target_id):
         probs = self.forward(x_ids)
-        loss = -math.log(max(probs[target_id], 1e-9))
-        c = self.cache; d_logits = list(probs); d_logits[target_id] -= 1.0
+        # Clamp prob to prevent log(0)
+        p_target = max(probs[target_id], 1e-9)
+        loss = -math.log(p_target)
+        
+        c = self.cache
+        d_logits = list(probs); d_logits[target_id] -= 1.0
+        
+        # --- Backprop Output ---
         for i in range(self.hidden_dim):
             for j in range(self.vocab_size): self.wout[i][j] -= self.lr * c['h2'][i] * d_logits[j]
         for j in range(self.vocab_size): self.bout[j] -= self.lr * d_logits[j]
+        
+        # --- Backprop Hidden 2 ---
         d_h2 = [sum(d_logits[j]*self.wout[i][j] for j in range(self.vocab_size)) for i in range(self.hidden_dim)]
         d_h2_pre = [d*g for d,g in zip(d_h2, self._relu_grad(c['h2_pre']))]
         for i in range(self.hidden_dim):
             for j in range(self.hidden_dim): self.w2[i][j] -= self.lr * c['h1'][i] * d_h2_pre[j]
         for j in range(self.hidden_dim): self.b2[j] -= self.lr * d_h2_pre[j]
+        
+        # --- Backprop Hidden 1 ---
         d_h1 = [sum(d_h2_pre[j]*self.w2[i][j] for j in range(self.hidden_dim)) for i in range(self.hidden_dim)]
         d_h1_pre = [d*g for d,g in zip(d_h1, self._relu_grad(c['h1_pre']))]
+        
         flat_emb = c['flat_emb']
         for i in range(len(flat_emb)):
             for j in range(self.hidden_dim): self.w1[i][j] -= self.lr * flat_emb[i] * d_h1_pre[j]
         for j in range(self.hidden_dim): self.b1[j] -= self.lr * d_h1_pre[j]
+        
+        # --- Backprop Embeddings ---
         d_flat_emb = [sum(d_h1_pre[j] * self.w1[i][j] for j in range(self.hidden_dim)) for i in range(len(flat_emb))]
         ed = self.embed_dim
         for idx, tid in enumerate(c['x_ids']):
             off = idx * ed
-            for j in range(ed): self.emb[tid][j] -= self.lr * d_flat_emb[off+j]
+            for j in range(ed): 
+                # Gradient Clipping: Prevent huge updates
+                grad = d_flat_emb[off+j]
+                if abs(grad) > 5.0: grad = 5.0 if grad > 0 else -5.0
+                self.emb[tid][j] -= self.lr * grad
+                
         return loss
 
     def save(self, model_path, vocab_path, stoi):
         state = {'lr':self.lr, 'vs':self.vocab_size, 'cl':self.context_len, 'hd':self.hidden_dim, 'ed':self.embed_dim, 'emb':self.emb, 'w1':self.w1, 'b1':self.b1, 'w2':self.w2, 'b2':self.b2, 'wout':self.wout, 'bout':self.bout}
         with open(model_path, 'w') as f: json.dump(state, f)
         with open(vocab_path, 'w') as f: json.dump(stoi, f)
-        print(f"💾 Saved weights & vocab")
 
     @classmethod
     def load(cls, model_path, vocab_path):
